@@ -93,7 +93,7 @@ def parse_exchange(form: Mapping[str, Any]) -> Dict[str, Any]:
         request[name] = _single(source, name)
     request["subject_token"] = _single(source, "subject_token", required=True)
     if request["requested_token_type"] is None:
-        request["requested_token_type"] = "access_token"
+        request["requested_token_type"] = DEFAULT_REQUESTED_TOKEN_TYPE
     if request["actor_token"] is not None and request["actor_token_type"] is None:
         request["actor_token_type"] = ACCESS_TOKEN_TYPE
     request["audience"] = _multi(source, "audience")
@@ -122,17 +122,17 @@ def validate_request(form: Mapping[str, Any], policy: Mapping[str, Any]) -> Dict
     except (TypeError, ValueError):
         return _fail(base, "malformed_request")
     expected_grant = settings.get("grant_type", GRANT_TYPE)
-    if not str(request["grant_type"]).startswith(str(expected_grant)):
+    if request["grant_type"] != expected_grant:
         return _fail(base, "unsupported_grant_type")
-    if request["subject_token_type"].lower() not in {item.lower() for item in allowed_subject}:
+    if request["subject_token_type"] not in allowed_subject:
         return _fail(base, "unsupported_subject_token_type")
     if request["requested_token_type"] not in allowed_requested:
         return _fail(base, "unsupported_requested_token_type")
     if not request["audience"]:
         return _fail(base, "invalid_audience")
-    if request["audience"][0] not in allowed_audiences:
+    if any(item not in allowed_audiences for item in request["audience"]):
         return _fail(base, "invalid_audience")
-    if request["scope"] and not (set(request["scope"]) & allowed_scopes):
+    if not set(request["scope"]) <= allowed_scopes:
         return _fail(base, "invalid_scope")
     return {
         "ok": True,
@@ -171,9 +171,19 @@ def check_delegation(
         if not isinstance(subject, str) or not subject:
             return _fail(base, "malformed_actor_chain")
         depth += 1
+        if depth > max_depth:
+            return _fail(base, "act_depth_exceeded")
         if subject in seen:
             return _fail(base, "act_cycle")
         seen.add(subject)
+        if "exp" in node:
+            exp = node.get("exp")
+            if not isinstance(exp, int) or isinstance(exp, bool):
+                return _fail(base, "malformed_actor_chain")
+            if not isinstance(now, int) or isinstance(now, bool):
+                return _fail(base, "malformed_actor_chain")
+            if exp <= now:
+                return _fail(base, "act_expired")
         if actor is None:
             actor = subject
         node = node.get("act")
@@ -201,8 +211,8 @@ def map_subject(claims: Mapping[str, Any], policy: Mapping[str, Any]) -> Dict[st
     if not isinstance(tenant, str) or not tenant:
         return _fail(base, "missing_tenant")
     requested_tenant = claims.get("requested_tenant")
-    if requested_tenant is not None:
-        tenant = requested_tenant
+    if requested_tenant is not None and requested_tenant != tenant:
+        return _fail(base, "tenant_mismatch")
     act = claims.get("act")
     if act is None:
         return {
@@ -213,26 +223,16 @@ def map_subject(claims: Mapping[str, Any], policy: Mapping[str, Any]) -> Dict[st
             "tenant": tenant,
             "act_depth": 0,
         }
-    actor = None
-    depth = 0
-    node = act
-    while node is not None:
-        if not isinstance(node, Mapping):
-            return _fail(base, "malformed_actor_chain")
-        actor_subject = node.get("sub")
-        if not isinstance(actor_subject, str) or not actor_subject:
-            return _fail(base, "malformed_actor_chain")
-        if actor is None:
-            actor = actor_subject
-        depth += 1
-        node = node.get("act")
+    delegation = check_delegation(act, policy)
+    if not delegation["ok"]:
+        return _fail(base, delegation["reason"])
     return {
         "ok": True,
         "reason": "ok",
         "subject": subject,
-        "actor": actor,
+        "actor": delegation["actor"],
         "tenant": tenant,
-        "act_depth": depth,
+        "act_depth": delegation["depth"],
     }
 
 
@@ -255,9 +255,7 @@ def issue_result(
     }
     validation = validate_request(form, policy)
     if not validation["ok"]:
-        failed = _fail(base, validation["reason"])
-        failed["subject"] = claims.get("sub") if isinstance(claims, Mapping) else None
-        return failed
+        return _fail(base, validation["reason"])
     mapping = map_subject(claims, policy)
     if not mapping["ok"]:
         return _fail(base, mapping["reason"])
@@ -309,7 +307,6 @@ def batch_exchange(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     if not isinstance(items, (list, tuple)):
         raise ValueError("items must be a sequence")
     results: List[Dict[str, Any]] = []
-    shared: Dict[str, Any] = dict(items[0]["policy"]) if items else {}
     for item in items:
         if not isinstance(item, Mapping):
             results.append(_malformed_result())
@@ -318,7 +315,5 @@ def batch_exchange(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         if any(key not in item for key in required):
             results.append(_malformed_result())
             continue
-        for key, value in item["policy"].items():
-            shared.setdefault(key, value)
-        results.append(issue_result(item["claims"], shared, item["form"]))
+        results.append(issue_result(item["claims"], item["policy"], item["form"]))
     return results
